@@ -118,6 +118,7 @@ comfyApp.registerExtension({
       const processedThumb = message?.grading_result?.[0] ?? message?.processed_thumbnail?.[0];
       const histogram = message?.histogram?.[0];
       const savedState = message?.grading_state?.[0];
+      const lutWarnings = Array.isArray(message?.lut_warnings) ? message.lut_warnings : undefined;
       if (typeof savedState === "string" && savedState.length < 500_000) {
         writeState(savedState);
       }
@@ -126,6 +127,7 @@ comfyApp.registerExtension({
         processedThumb,
         histogram,
         savedState,
+        lutWarnings,
       });
     };
 

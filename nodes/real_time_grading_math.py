@@ -10,11 +10,17 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 import torch
 import torch.nn.functional as F
+
+try:  # Support both package-relative and direct (test) imports.
+    from . import real_time_grading_filters as gf
+except ImportError:  # pragma: no cover - exercised by direct file loading in tests
+    import real_time_grading_filters as gf  # type: ignore
 
 STATE_VERSION = 1
 GRADIENT_BLEND_MODES = ["Normal", "Overlay", "Soft Light", "Multiply", "Screen"]
@@ -78,6 +84,8 @@ def default_params() -> dict[str, Any]:
         "sharpen": 0.0,
         "vignette_intensity": 0.0,
         "film_grain": 0.0,
+        "lut": gf.default_lut_params(),
+        "filters": gf.default_filters_params(),
     }
 
 
@@ -223,6 +231,8 @@ def validate_params(raw: Any) -> dict[str, Any]:
         "sharpen": clamp_float(raw.get("sharpen", 0.0), 0.0, 2.0, 0.0),
         "vignette_intensity": clamp_float(raw.get("vignette_intensity", 0.0), 0.0, 1.5, 0.0),
         "film_grain": clamp_float(raw.get("film_grain", 0.0), 0.0, 0.1, 0.0),
+        "lut": gf.validate_lut_params(raw.get("lut")),
+        "filters": gf.validate_filters_params(raw.get("filters")),
     }
 
     if "overall_strength" in raw:
@@ -311,6 +321,12 @@ def is_identity_params(params: dict[str, Any]) -> bool:
         or params.get("vignette_intensity", 0.0) > 1e-6
         or params.get("film_grain", 0.0) > 1e-6
     ):
+        return False
+
+    if not gf.is_identity_lut(params.get("lut")):
+        return False
+
+    if not gf.is_identity_filters(params.get("filters")):
         return False
 
     return True
@@ -502,6 +518,8 @@ def grade_frame_rgb(
     rgb_hwc: torch.Tensor,
     params: dict[str, Any],
     frame_index: int = 0,
+    luts_dir: Path | None = None,
+    warnings_out: list[str] | None = None,
 ) -> torch.Tensor:
     """Grade a single ``[H, W, 3]`` float32 tensor in ``[0, 1]``."""
     if is_identity_params(params):
@@ -552,6 +570,10 @@ def grade_frame_rgb(
     bloom_threshold = float(bloom.get("threshold", 0.8))
     bloom_radius = float(bloom.get("radius", 2.0))
 
+    lut_params = params.get("lut")
+    lut_placement = lut_params.get("placement", "post") if isinstance(lut_params, dict) else "post"
+    filters_params = params.get("filters")
+
     need_grid = chromatic_aberration > 0.0 or vignette_intensity > 0.0
     grid: torch.Tensor | None = None
     if need_grid:
@@ -588,6 +610,10 @@ def grade_frame_rgb(
             x[:, 2:3], grid_blue, mode="bilinear", padding_mode="border", align_corners=True
         )
         x = torch.cat([r_chan, g_chan, b_chan], dim=1)
+
+    # 2b. Optional Pre-Grade .cube LUT
+    if lut_placement == "pre":
+        x = gf.apply_cube_lut_bchw(x, lut_params, luts_dir=luts_dir, warnings_out=warnings_out)
 
     # 3. White Balance (Temperature & Tint)
     if abs(temperature) > 1e-6 or abs(tint) > 1e-6:
@@ -679,6 +705,11 @@ def grade_frame_rgb(
 
         x = torch.clamp((1.0 - grad_opacity) * x + grad_opacity * blended, 0.0, 1.0)
 
+    # 9b. Post-Grade .cube LUT (default placement) & Isolated Filter Stage
+    if lut_placement != "pre":
+        x = gf.apply_cube_lut_bchw(x, lut_params, luts_dir=luts_dir, warnings_out=warnings_out)
+    x = gf.apply_filter_stage_bchw(x, filters_params, frame_index=frame_index)
+
     # 10. Bloom (highlight threshold + downsampled separable Gaussian blur)
     if bloom_intensity > 0.0:
         bloom_threshold_scale = max(1e-6, 1.0 - bloom_threshold)
@@ -719,6 +750,8 @@ def apply_grading_batch(
     device: torch.device | None = None,
     output_device: torch.device | None = None,
     output_dtype: torch.dtype = torch.float32,
+    luts_dir: Path | None = None,
+    warnings_out: list[str] | None = None,
 ) -> torch.Tensor:
     """Apply full-resolution grading to an ``IMAGE`` batch ``[B, H, W, C]``."""
     if image.ndim == 3:
@@ -767,7 +800,13 @@ def apply_grading_batch(
             rgb_in = frame[:, :, :3]
             alpha_in = None
 
-        graded_rgb = grade_frame_rgb(rgb_in, sanitized_params, frame_index=idx)
+        graded_rgb = grade_frame_rgb(
+            rgb_in,
+            sanitized_params,
+            frame_index=idx,
+            luts_dir=luts_dir,
+            warnings_out=warnings_out,
+        )
 
         # Blend with original according to overall_strength and optional mask
         if mask_bhw1 is not None:
