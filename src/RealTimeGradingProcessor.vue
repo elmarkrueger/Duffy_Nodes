@@ -723,7 +723,21 @@
                   </div>
                 </div>
 
-                <!-- TAB 4: SHADERS & FX -->
+                <!-- TAB 4: 3D / 1D .CUBE LUTS & FILTERS -->
+                <div v-else-if="activeTab === 'lut'" class="rtg-panel-stack">
+                  <GradingFilterPanel
+                    :lut="params.lut"
+                    :filters="params.filters"
+                    :loaded-meta="loadedLutMeta"
+                    :loading="lutLoading"
+                    :error-message="lutErrorMessage"
+                    @update-lut="onUpdateLut"
+                    @update-filters="onUpdateFilters"
+                    @catalog-refreshed="onLutCatalogRefreshed"
+                  />
+                </div>
+
+                <!-- TAB 5: SHADERS & FX -->
                 <div v-else-if="activeTab === 'fx'" class="rtg-panel-stack">
                   <div class="rtg-group-card">
                     <div class="rtg-group-title">Optical &amp; Detail</div>
@@ -863,6 +877,16 @@
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from "vue";
 // @ts-ignore - resolved at runtime by ComfyUI
 import { api } from "COMFY_API";
+import GradingFilterPanel, {
+  type FiltersState,
+  type LoadedLutMeta,
+  type LutState,
+} from "./components/GradingFilterPanel.vue";
+import {
+  fetchBinaryLut,
+  getLutRgbaUint8,
+  type ParsedBinaryLut,
+} from "./utils/lutLoader";
 
 const PAUSE_EVENT = "duffy-grading-pause";
 const RESUME_ROUTE = "/duffy/grading/resume";
@@ -920,9 +944,48 @@ interface GradingPayload {
   sharpen: number;
   vignette_intensity: number;
   film_grain: number;
+  lut: LutState;
+  filters: FiltersState;
   input_signature?: string;
   overall_strength?: number;
 }
+
+const DEFAULT_FILTERS = (): FiltersState => ({
+  enabled: false,
+  master_strength: 1.0,
+  split_toning: {
+    shadow_color: "#1e3a5f",
+    highlight_color: "#f59e0b",
+    balance: 0.0,
+    strength: 0.0,
+  },
+  film_finish: {
+    vintage_fade: 0.0,
+    bleach_bypass: 0.0,
+  },
+  halation: {
+    intensity: 0.0,
+    threshold: 0.78,
+    radius_pct: 1.2,
+    warmth: 0.85,
+  },
+  diffusion: {
+    intensity: 0.0,
+    radius_pct: 1.5,
+    mode: "pro_mist",
+  },
+  detail: {
+    clarity: 0.0,
+    usm_amount: 0.0,
+    usm_radius_pct: 0.25,
+    usm_threshold: 0.02,
+  },
+  denoise: {
+    strength: 0.0,
+    radius_pct: 0.45,
+    edge_threshold: 0.12,
+  },
+});
 
 const DEFAULT_PAYLOAD = (): GradingPayload => ({
   version: 1,
@@ -970,13 +1033,21 @@ const DEFAULT_PAYLOAD = (): GradingPayload => ({
   sharpen: 0.0,
   vignette_intensity: 0.0,
   film_grain: 0.0,
+  lut: {
+    enabled: false,
+    path: "",
+    strength: 1.0,
+    placement: "post",
+  },
+  filters: DEFAULT_FILTERS(),
 });
 
 const INSPECTOR_TABS = [
-  { id: "tone", label: "Color & Tone" },
-  { id: "curves", label: "RGB Curves" },
-  { id: "gradient", label: "Gradient Map" },
-  { id: "fx", label: "Shaders & FX" },
+  { id: "tone", label: "Tone" },
+  { id: "curves", label: "Curves" },
+  { id: "gradient", label: "Gradient" },
+  { id: "lut", label: "LUT / Filter" },
+  { id: "fx", label: "FX" },
 ] as const;
 
 const PRESET_LIST = [
@@ -1055,12 +1126,45 @@ const luts = reactive({
   b: new Float32Array(256),
 });
 
+const lutLoading = ref(false);
+const lutErrorMessage = ref("");
+const loadedLutMeta = ref<LoadedLutMeta | null>(null);
+
 let proxyImageElement: HTMLImageElement | null = null;
 let webglContext: WebGL2RenderingContext | null = null;
-let webglProgram: WebGLProgram | null = null;
+let webglPass1Program: WebGLProgram | null = null;
+let webglPass2Program: WebGLProgram | null = null;
+let webglBilateralProgram: WebGLProgram | null = null;
+let webglBlurProgram: WebGLProgram | null = null;
+let webglQuadBuffer: WebGLBuffer | null = null;
+let baseFbo: WebGLFramebuffer | null = null;
+let baseTexture: WebGLTexture | null = null;
+let baseTexW = 0;
+let baseTexH = 0;
+let denoiseTmpFbo: WebGLFramebuffer | null = null;
+let denoiseTmpTex: WebGLTexture | null = null;
+let workFbo: WebGLFramebuffer | null = null;
+let workTex: WebGLTexture | null = null;
+let denoiseW = 0;
+let denoiseH = 0;
+let blurPingFbo: WebGLFramebuffer | null = null;
+let blurPingTex: WebGLTexture | null = null;
+let halationFbo: WebGLFramebuffer | null = null;
+let halationTex: WebGLTexture | null = null;
+let diffusionFbo: WebGLFramebuffer | null = null;
+let diffusionTex: WebGLTexture | null = null;
+let bloomFbo: WebGLFramebuffer | null = null;
+let bloomTex: WebGLTexture | null = null;
+let blurW = 0;
+let blurH = 0;
 let imageTexture: WebGLTexture | null = null;
 let lutTexture: WebGLTexture | null = null;
 let gradTexture: WebGLTexture | null = null;
+let lut3dTexture: WebGLTexture | null = null;
+let lut1dTexture: WebGLTexture | null = null;
+let activeParsedLut: ParsedBinaryLut | null = null;
+let uploadedLutKey = "";
+let lutLoadRequestId = 0;
 let webglReady = false;
 let animFrameId = 0;
 let rehydrateTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1096,6 +1200,17 @@ function isDefaultCurvePoints(pts: [number, number][] | undefined): boolean {
   );
 }
 
+function isIdentityFilters(f: FiltersState): boolean {
+  if (!f.enabled || f.master_strength <= 1e-4) return true;
+  if (f.split_toning.strength > 1e-4) return false;
+  if (f.film_finish.vintage_fade > 1e-4 || f.film_finish.bleach_bypass > 1e-4) return false;
+  if (f.halation.intensity > 1e-4) return false;
+  if (f.diffusion.intensity > 1e-4) return false;
+  if (Math.abs(f.detail.clarity) > 1e-4 || f.detail.usm_amount > 1e-4) return false;
+  if (f.denoise.strength > 1e-4) return false;
+  return true;
+}
+
 const isIdentity = computed(() => {
   const c = params.curves;
   if (!CURVE_CHANNELS.every((ch) => isDefaultCurvePoints(c[ch]))) return false;
@@ -1120,6 +1235,8 @@ const isIdentity = computed(() => {
     params.vignette_intensity > 1e-4 ||
     params.film_grain > 1e-4
   ) return false;
+  if (params.lut.enabled && params.lut.path && params.lut.strength > 1e-4) return false;
+  if (!isIdentityFilters(params.filters)) return false;
   return true;
 });
 
@@ -1129,6 +1246,21 @@ const activeSummaryTags = computed(() => {
   }
   const tags: string[] = [];
   if (overallStrength.value < 0.999) tags.push(`Mix ${Math.round(overallStrength.value * 100)}%`);
+  if (params.lut.enabled && params.lut.path && params.lut.strength > 1e-4) {
+    const shortName = params.lut.path.split("/").pop()?.replace(/\.cube$/i, "") || "LUT";
+    tags.push(`LUT: ${shortName} (${Math.round(params.lut.strength * 100)}%)`);
+  }
+  if (!isIdentityFilters(params.filters)) {
+    const f = params.filters;
+    if (f.split_toning.strength > 0.01) tags.push("Split-Tone");
+    if (f.film_finish.vintage_fade > 0.01) tags.push("Fade");
+    if (f.film_finish.bleach_bypass > 0.01) tags.push("Bleach");
+    if (f.halation.intensity > 0.01) tags.push("Halation");
+    if (f.diffusion.intensity > 0.01) tags.push(f.diffusion.mode === "orton" ? "Orton" : "Pro-Mist");
+    if (Math.abs(f.detail.clarity) > 0.01) tags.push("Clarity");
+    if (f.detail.usm_amount > 0.01) tags.push("USM");
+    if (f.denoise.strength > 0.01) tags.push("Denoise");
+  }
   if (Math.abs(params.white_balance.temperature) > 0.01 || Math.abs(params.white_balance.tint) > 0.01)
     tags.push("White Balance");
   if (Math.abs(params.exposure_contrast_saturation.exposure) > 0.01)
@@ -1277,24 +1409,37 @@ function getCurvePath(channel: CurveChannel): string {
 }
 
 // ---------------------------------------------------------------------------
-// WebGL2 Real-Time Shader Engine
+// WebGL2 Real-Time 2-Pass FBO + Mipmap Shader Engine
 // ---------------------------------------------------------------------------
 
 const VS_SOURCE = `#version 300 es
   in vec2 position;
   in vec2 texCoord;
-  out vec2 v_texCoord;
+  out vec2 v_origUv;
+  out vec2 v_fboUv;
   void main() {
     gl_Position = vec4(position, 0.0, 1.0);
-    v_texCoord = vec2(texCoord.x, 1.0 - texCoord.y);
+    v_origUv = vec2(texCoord.x, 1.0 - texCoord.y);
+    v_fboUv = texCoord;
   }
 `;
 
-const FS_SOURCE = `#version 300 es
+// PASS 1: Sharpen, Chromatic Aberration, Pre/Post .cube LUT, Primary Color/Tone, Curves, Gradient Map
+// Renders into offscreen baseTexture FBO so Pass 2 spatial filters & Bloom read a single pre-graded mipmap pyramid.
+const FS_PASS1_SOURCE = `#version 300 es
   precision highp float;
+  precision highp sampler3D;
   uniform sampler2D u_image;
   uniform sampler2D u_curvesLut;
   uniform sampler2D u_gradientMap;
+  uniform sampler3D u_lut3d;
+  uniform sampler2D u_lut1d;
+  uniform int u_lutType;
+  uniform int u_lutPlacement;
+  uniform float u_lutStrength;
+  uniform float u_lutSize;
+  uniform vec3 u_lutDomainMin;
+  uniform vec3 u_lutDomainMax;
   uniform int u_gradientEnabled;
   uniform float u_gradientOpacity;
   uniform int u_gradientBlendingMode;
@@ -1312,15 +1457,9 @@ const FS_SOURCE = `#version 300 es
   uniform float u_gamma;
   uniform float u_gain;
   uniform float u_chromatic_aberration;
-  uniform float u_grain_intensity;
   uniform float u_sharpen_intensity;
-  uniform float u_vignette_intensity;
-  uniform float u_bloom_intensity;
-  uniform float u_bloom_threshold;
-  uniform float u_bloom_radius;
-  uniform float u_overall_strength;
 
-  in vec2 v_texCoord;
+  in vec2 v_origUv;
   out vec4 fragColor;
 
   vec3 blendOverlay(vec3 base, vec3 blend) {
@@ -1437,20 +1576,33 @@ const FS_SOURCE = `#version 300 es
     return mix(color, blended, u_gradientOpacity);
   }
 
-  vec3 processSampleColor(vec2 sampleUv) {
-    vec3 sampled = texture(u_image, sampleUv).rgb;
-    sampled = applyColorAndTone(sampled);
-    sampled = applyCurves(sampled);
-    sampled = applyGradientMap(sampled);
-    return sampled;
+  vec3 applyCubeLut(vec3 color) {
+    if (u_lutType == 0 || u_lutStrength <= 1e-4 || u_lutSize < 2.0) {
+      return color;
+    }
+    vec3 denom = max(u_lutDomainMax - u_lutDomainMin, vec3(1e-6));
+    vec3 norm = clamp((color - u_lutDomainMin) / denom, 0.0, 1.0);
+    vec3 mapped;
+    if (u_lutType == 3) {
+      vec3 uvw = (norm * (u_lutSize - 1.0) + 0.5) / u_lutSize;
+      mapped = texture(u_lut3d, uvw).rgb;
+    } else {
+      float scale = (u_lutSize - 1.0) / u_lutSize;
+      float offset = 0.5 / u_lutSize;
+      mapped = vec3(
+        texture(u_lut1d, vec2(norm.r * scale + offset, 0.5)).r,
+        texture(u_lut1d, vec2(norm.g * scale + offset, 0.5)).g,
+        texture(u_lut1d, vec2(norm.b * scale + offset, 0.5)).b
+      );
+    }
+    return clamp(mix(color, mapped, u_lutStrength), 0.0, 1.0);
   }
 
   void main() {
-    vec2 uv = v_texCoord;
-    vec3 origColor = texture(u_image, uv).rgb;
-    vec3 centerColor = origColor;
+    vec2 uv = v_origUv;
+    vec3 centerColor = texture(u_image, uv).rgb;
 
-    // 1. Sharpening
+    // 1. Sharpening (Laplacian)
     if (u_sharpen_intensity > 0.0) {
       vec2 texelSize = 1.0 / vec2(textureSize(u_image, 0));
       vec3 left = texture(u_image, uv - vec2(texelSize.x, 0.0)).rgb;
@@ -1472,6 +1624,11 @@ const FS_SOURCE = `#version 300 es
       color.b = texture(u_image, clamp(uv - offset, 0.0, 1.0)).b;
     }
 
+    // 2b. Optional Pre-Grade .cube LUT
+    if (u_lutPlacement == 1) {
+      color = applyCubeLut(color);
+    }
+
     // 3-7. Color & Tone
     color = applyColorAndTone(color);
 
@@ -1481,54 +1638,344 @@ const FS_SOURCE = `#version 300 es
     // 9. Gradient Map
     color = applyGradientMap(color);
 
-    // 10. Bloom
-    if (u_bloom_intensity > 0.0 && u_bloom_radius > 0.0) {
-      vec2 texelSize = 1.0 / vec2(textureSize(u_image, 0));
-      vec2 bloomStep = texelSize * u_bloom_radius;
-      float bloomMaskDenom = max(1e-6, 1.0 - u_bloom_threshold);
+    // 9b. Post-Grade .cube LUT (default placement)
+    if (u_lutPlacement != 1) {
+      color = applyCubeLut(color);
+    }
 
-      vec3 bloomAccum = vec3(0.0);
-      float weightAccum = 0.0;
+    fragColor = vec4(clamp(color, 0.0, 1.0), 1.0);
+  }
+`;
 
-      float centerWeight = 0.227027;
-      float centerLum = dot(color, vec3(0.2126, 0.7152, 0.0722));
-      float centerMask = clamp((centerLum - u_bloom_threshold) / bloomMaskDenom, 0.0, 1.0);
-      bloomAccum += color * centerMask * centerWeight;
-      weightAccum += centerWeight;
+// PASS 1b: Separable 9-tap Edge-Preserving Bilateral Denoise (matches PyTorch _bilateral_1d_pass)
+const FS_BILATERAL_SOURCE = `#version 300 es
+  precision highp float;
+  uniform sampler2D u_srcTex;
+  uniform sampler2D u_origBaseTex;
+  uniform vec2 u_dir;
+  uniform float u_stepPx;
+  uniform float u_edgeThreshold;
+  uniform float u_blendStrength; // <= 0 on H pass (output raw); > 0 on V pass (mix with u_origBaseTex)
 
-      float nearWeight = 0.316216;
-      vec2 nearOffsets[4];
-      nearOffsets[0] = vec2(1.3846, 0.0);
-      nearOffsets[1] = vec2(-1.3846, 0.0);
-      nearOffsets[2] = vec2(0.0, 1.3846);
-      nearOffsets[3] = vec2(0.0, -1.3846);
-      for (int i = 0; i < 4; i++) {
-        vec3 sCol = processSampleColor(clamp(uv + nearOffsets[i] * bloomStep, 0.0, 1.0));
-        float sLum = dot(sCol, vec3(0.2126, 0.7152, 0.0722));
-        float sMask = clamp((sLum - u_bloom_threshold) / bloomMaskDenom, 0.0, 1.0);
-        bloomAccum += sCol * sMask * nearWeight;
-        weightAccum += nearWeight;
+  in vec2 v_fboUv;
+  out vec4 fragColor;
+
+  void main() {
+    vec2 uv = v_fboUv;
+    vec2 texSize = max(vec2(textureSize(u_srcTex, 0)), vec2(1.0));
+    vec2 stepUv = (u_dir * max(1.0, u_stepPx)) / texSize;
+
+    vec3 center = texture(u_srcTex, uv).rgb;
+    float sigmaR = max(u_edgeThreshold, 1e-4);
+    float invTwoSigmaR2 = 1.0 / (2.0 * sigmaR * sigmaR);
+
+    vec3 acc = center;
+    float wSum = 1.0;
+
+    for (int k = -4; k <= 4; k++) {
+      if (k == 0) continue;
+      float fk = float(k);
+      float wSpatial = exp(-0.5 * (fk * 0.5) * (fk * 0.5));
+      vec3 nb = texture(u_srcTex, clamp(uv + stepUv * fk, 0.0, 1.0)).rgb;
+      vec3 diff = nb - center;
+      float distSq = dot(diff, diff) / 3.0;
+      float w = wSpatial * exp(-distSq * invTwoSigmaR2);
+      acc += nb * w;
+      wSum += w;
+    }
+
+    vec3 denoised = clamp(acc / max(wSum, 1e-6), 0.0, 1.0);
+    if (u_blendStrength > 0.0) {
+      vec3 origBase = texture(u_origBaseTex, uv).rgb;
+      denoised = mix(origBase, denoised, clamp(u_blendStrength, 0.0, 1.0));
+    }
+    fragColor = vec4(denoised, 1.0);
+  }
+`;
+
+// MULTI-PASS SEPARABLE GAUSSIAN BLUR (Half-Res H + V for Halation, Pro-Mist/Orton Diffusion, and Bloom)
+const FS_SEPARABLE_BLUR_SOURCE = `#version 300 es
+  precision highp float;
+  uniform sampler2D u_srcTex;
+  uniform vec2 u_dir;
+  uniform float u_stepPx;
+  uniform int u_extractMode; // 0 = direct, 1 = quadratic highlight (halation), 2 = linear highlight (bloom)
+  uniform float u_threshold;
+  uniform int u_applyPerPixel;
+  uniform vec3 u_stShadowColor;
+  uniform vec3 u_stHighlightColor;
+  uniform float u_stBalance;
+  uniform float u_stStrength;
+  uniform float u_vintageFade;
+  uniform float u_bleachBypass;
+
+  in vec2 v_fboUv;
+  out vec4 fragColor;
+
+  float rec709(vec3 c) {
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+  }
+
+  vec3 applyPerPixel(vec3 c) {
+    vec3 outC = c;
+    if (u_stStrength > 1e-4) {
+      float lum = rec709(outC);
+      float pivot = clamp(0.5 - u_stBalance * 0.35, 0.1, 0.9);
+      float hiW = smoothstep(pivot - 0.3, pivot + 0.3, lum);
+      vec3 tint = mix(u_stShadowColor, u_stHighlightColor, hiW);
+      vec3 soft = (1.0 - 2.0 * tint) * (outC * outC) + 2.0 * tint * outC;
+      outC = clamp(mix(outC, soft, u_stStrength), 0.0, 1.0);
+    }
+    if (u_vintageFade > 1e-4) {
+      float lift = u_vintageFade * 0.14;
+      float ceilVal = 1.0 - u_vintageFade * 0.05;
+      vec3 faded = lift + outC * (ceilVal - lift);
+      outC = clamp(faded + (1.0 - faded) * (1.0 - faded) * (u_vintageFade * 0.04), 0.0, 1.0);
+    }
+    if (u_bleachBypass > 1e-4) {
+      vec3 l3 = vec3(rec709(outC));
+      vec3 overlay = mix(2.0 * outC * l3, 1.0 - 2.0 * (1.0 - outC) * (1.0 - l3), step(0.5, outC));
+      outC = clamp(mix(outC, mix(overlay, l3, 0.35), u_bleachBypass), 0.0, 1.0);
+    }
+    return outC;
+  }
+
+  vec3 fetchTap(vec2 uv) {
+    vec3 s = texture(u_srcTex, clamp(uv, 0.0, 1.0)).rgb;
+    if (u_applyPerPixel == 1) {
+      s = applyPerPixel(s);
+    }
+    if (u_extractMode == 1) {
+      float denom = max(1e-5, 1.0 - u_threshold);
+      float m = clamp((rec709(s) - u_threshold) / denom, 0.0, 1.0);
+      return s * (m * m);
+    } else if (u_extractMode == 2) {
+      float denom = max(1e-5, 1.0 - u_threshold);
+      float m = clamp((rec709(s) - u_threshold) / denom, 0.0, 1.0);
+      return s * m;
+    }
+    return s;
+  }
+
+  void main() {
+    vec2 uv = v_fboUv;
+    vec2 texSize = max(vec2(textureSize(u_srcTex, 0)), vec2(1.0));
+    vec2 stepUv = (u_dir * max(0.5, u_stepPx)) / texSize;
+
+    // Normalized 9-tap Gaussian weights (sigma ~ 2.0 taps)
+    float weights[5];
+    weights[0] = 0.204164;
+    weights[1] = 0.180174;
+    weights[2] = 0.123832;
+    weights[3] = 0.066282;
+    weights[4] = 0.027630;
+
+    vec3 acc = fetchTap(uv) * weights[0];
+    for (int k = 1; k <= 4; k++) {
+      vec2 off = stepUv * float(k);
+      acc += (fetchTap(uv + off) + fetchTap(uv - off)) * weights[k];
+    }
+    fragColor = vec4(clamp(acc, 0.0, 1.0), 1.0);
+  }
+`;
+
+// PASS 2: Phase 3 & 4 Finishing Filters + Multi-Pass Separable Optical FX + Vignette + Film Grain
+const FS_PASS2_SOURCE = `#version 300 es
+  precision highp float;
+  uniform sampler2D u_image;
+  uniform sampler2D u_baseTex;
+  uniform sampler2D u_workTex;
+  uniform sampler2D u_halationTex;
+  uniform sampler2D u_diffusionTex;
+  uniform sampler2D u_bloomTex;
+
+  // Phase 3 & 4 Finishing Filters
+  uniform int u_filtersEnabled;
+  uniform float u_filterMasterStrength;
+  uniform vec3 u_stShadowColor;
+  uniform vec3 u_stHighlightColor;
+  uniform float u_stBalance;
+  uniform float u_stStrength;
+  uniform float u_vintageFade;
+  uniform float u_bleachBypass;
+  uniform float u_clarity;
+  uniform float u_usmAmount;
+  uniform float u_usmRadiusPct;
+  uniform float u_usmThreshold;
+  uniform float u_halationIntensity;
+  uniform float u_halationWarmth;
+  uniform float u_diffusionIntensity;
+  uniform int u_diffusionMode; // 0 = pro_mist, 1 = orton
+
+  // Optical FX & Master Blend
+  uniform float u_bloom_intensity;
+  uniform float u_vignette_intensity;
+  uniform float u_grain_intensity;
+  uniform float u_overall_strength;
+
+  in vec2 v_origUv;
+  in vec2 v_fboUv;
+  out vec4 fragColor;
+
+  float rec709(vec3 c) {
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+  }
+
+  vec3 applyPerPixelFilters(vec3 c) {
+    vec3 outC = c;
+
+    // Split-Toning (Soft Light)
+    if (u_stStrength > 1e-4) {
+      float lum = rec709(outC);
+      float pivot = clamp(0.5 - u_stBalance * 0.35, 0.1, 0.9);
+      float hiW = smoothstep(pivot - 0.3, pivot + 0.3, lum);
+      vec3 tint = mix(u_stShadowColor, u_stHighlightColor, hiW);
+      vec3 soft = (1.0 - 2.0 * tint) * (outC * outC) + 2.0 * tint * outC;
+      outC = clamp(mix(outC, soft, u_stStrength), 0.0, 1.0);
+    }
+
+    // Vintage Fade
+    if (u_vintageFade > 1e-4) {
+      float lift = u_vintageFade * 0.14;
+      float ceilVal = 1.0 - u_vintageFade * 0.05;
+      vec3 faded = lift + outC * (ceilVal - lift);
+      outC = clamp(faded + (1.0 - faded) * (1.0 - faded) * (u_vintageFade * 0.04), 0.0, 1.0);
+    }
+
+    // Bleach Bypass
+    if (u_bleachBypass > 1e-4) {
+      vec3 l3 = vec3(rec709(outC));
+      vec3 overlay = mix(
+        2.0 * outC * l3,
+        1.0 - 2.0 * (1.0 - outC) * (1.0 - l3),
+        step(0.5, outC)
+      );
+      vec3 bleached = mix(overlay, l3, 0.35);
+      outC = clamp(mix(outC, bleached, u_bleachBypass), 0.0, 1.0);
+    }
+
+    return outC;
+  }
+
+  // 13-tap mipmap-assisted resolution-normalized Gaussian blur (for Clarity & USM)
+  vec3 sampleGaussianWork(vec2 uv, vec2 texelSize, float sigmaPx, bool withPerPixel) {
+    float lod = clamp(log2(max(sigmaPx * 0.55, 1.0)), 0.0, 5.0);
+    vec2 s1 = texelSize * (sigmaPx * 0.85);
+    vec2 s2 = texelSize * (sigmaPx * 1.75);
+    vec2 d1 = s1 * 0.707107;
+
+    vec3 c0 = textureLod(u_workTex, uv, lod).rgb;
+    vec3 c1 = textureLod(u_workTex, clamp(uv + vec2(s1.x, 0.0), 0.0, 1.0), lod).rgb;
+    vec3 c2 = textureLod(u_workTex, clamp(uv - vec2(s1.x, 0.0), 0.0, 1.0), lod).rgb;
+    vec3 c3 = textureLod(u_workTex, clamp(uv + vec2(0.0, s1.y), 0.0, 1.0), lod).rgb;
+    vec3 c4 = textureLod(u_workTex, clamp(uv - vec2(0.0, s1.y), 0.0, 1.0), lod).rgb;
+    vec3 c5 = textureLod(u_workTex, clamp(uv + vec2(d1.x, d1.y), 0.0, 1.0), lod).rgb;
+    vec3 c6 = textureLod(u_workTex, clamp(uv + vec2(-d1.x, d1.y), 0.0, 1.0), lod).rgb;
+    vec3 c7 = textureLod(u_workTex, clamp(uv + vec2(d1.x, -d1.y), 0.0, 1.0), lod).rgb;
+    vec3 c8 = textureLod(u_workTex, clamp(uv + vec2(-d1.x, -d1.y), 0.0, 1.0), lod).rgb;
+    vec3 c9 = textureLod(u_workTex, clamp(uv + vec2(s2.x, 0.0), 0.0, 1.0), lod).rgb;
+    vec3 c10 = textureLod(u_workTex, clamp(uv - vec2(s2.x, 0.0), 0.0, 1.0), lod).rgb;
+    vec3 c11 = textureLod(u_workTex, clamp(uv + vec2(0.0, s2.y), 0.0, 1.0), lod).rgb;
+    vec3 c12 = textureLod(u_workTex, clamp(uv - vec2(0.0, s2.y), 0.0, 1.0), lod).rgb;
+
+    if (withPerPixel) {
+      c0 = applyPerPixelFilters(c0);
+      c1 = applyPerPixelFilters(c1);
+      c2 = applyPerPixelFilters(c2);
+      c3 = applyPerPixelFilters(c3);
+      c4 = applyPerPixelFilters(c4);
+      c5 = applyPerPixelFilters(c5);
+      c6 = applyPerPixelFilters(c6);
+      c7 = applyPerPixelFilters(c7);
+      c8 = applyPerPixelFilters(c8);
+      c9 = applyPerPixelFilters(c9);
+      c10 = applyPerPixelFilters(c10);
+      c11 = applyPerPixelFilters(c11);
+      c12 = applyPerPixelFilters(c12);
+    }
+
+    return c0 * 0.196482
+      + (c1 + c2 + c3 + c4) * 0.110
+      + (c5 + c6 + c7 + c8) * 0.058
+      + (c9 + c10 + c11 + c12) * 0.0328795;
+  }
+
+  void main() {
+    vec2 uv = v_fboUv;
+    vec3 origColor = texture(u_image, v_origUv).rgb;
+    vec3 preFilters = texture(u_baseTex, uv).rgb;
+    vec3 color = texture(u_workTex, uv).rgb;
+
+    vec2 texSize = vec2(textureSize(u_workTex, 0));
+    vec2 texelSize = 1.0 / max(texSize, vec2(1.0));
+    float shortEdge = max(1.0, min(texSize.x, texSize.y));
+
+    // Finishing Filters Stage (strict bypass when inactive)
+    if (u_filtersEnabled == 1 && u_filterMasterStrength > 1e-4) {
+      bool hasPerPixel = (u_stStrength > 1e-4) || (u_vintageFade > 1e-4) || (u_bleachBypass > 1e-4);
+      if (hasPerPixel) {
+        color = applyPerPixelFilters(color);
       }
 
-      float farWeight = 0.070270;
-      vec2 farOffsets[4];
-      farOffsets[0] = vec2(3.2308, 3.2308);
-      farOffsets[1] = vec2(-3.2308, 3.2308);
-      farOffsets[2] = vec2(3.2308, -3.2308);
-      farOffsets[3] = vec2(-3.2308, -3.2308);
-      for (int i = 0; i < 4; i++) {
-        vec3 sCol = processSampleColor(clamp(uv + farOffsets[i] * bloomStep, 0.0, 1.0));
-        float sLum = dot(sCol, vec3(0.2126, 0.7152, 0.0722));
-        float sMask = clamp((sLum - u_bloom_threshold) / bloomMaskDenom, 0.0, 1.0);
-        bloomAccum += sCol * sMask * farWeight;
-        weightAccum += farWeight;
+      // Clarity (Local Contrast)
+      if (abs(u_clarity) > 1e-4) {
+        float sigmaC = max(0.75, 0.022 * shortEdge);
+        vec3 blurC = sampleGaussianWork(uv, texelSize, sigmaC, hasPerPixel);
+        vec3 detailC = color - blurC;
+        float lumC = rec709(color);
+        float midMask = clamp(4.0 * lumC * (1.0 - lumC), 0.0, 1.0);
+        color = clamp(color + detailC * (u_clarity * 0.85) * (0.25 + 0.75 * midMask), 0.0, 1.0);
       }
 
-      vec3 bloom = bloomAccum / max(weightAccum, 1e-6);
+      // Unsharp Mask
+      if (u_usmAmount > 1e-4) {
+        float sigmaU = max(0.4, (u_usmRadiusPct * 0.01) * shortEdge);
+        vec3 blurU = sampleGaussianWork(uv, texelSize, sigmaU, hasPerPixel);
+        vec3 diffU = color - blurU;
+        if (u_usmThreshold > 1e-5) {
+          float edgeW = smoothstep(u_usmThreshold, u_usmThreshold + 0.02, abs(rec709(diffU)));
+          color = clamp(color + diffU * u_usmAmount * edgeW, 0.0, 1.0);
+        } else {
+          color = clamp(color + diffU * u_usmAmount, 0.0, 1.0);
+        }
+      }
+
+      // Film Halation (from true separable half-res Gaussian FBO)
+      if (u_halationIntensity > 1e-4) {
+        vec3 hlBlur = texture(u_halationTex, uv).rgb;
+        vec3 halTint = mix(vec3(1.0, 0.36, 0.10), vec3(1.0, 0.14, 0.03), u_halationWarmth);
+        vec3 glow = clamp(hlBlur * halTint * (u_halationIntensity * 1.4), 0.0, 1.0);
+        color = clamp(1.0 - (1.0 - color) * (1.0 - glow), 0.0, 1.0);
+      }
+
+      // Optical Diffusion (from true separable half-res Gaussian FBO)
+      if (u_diffusionIntensity > 1e-4) {
+        vec3 blurD = texture(u_diffusionTex, uv).rgb;
+        if (u_diffusionMode == 1) {
+          vec3 brightBlur = clamp(1.0 - (1.0 - blurD) * (1.0 - blurD), 0.0, 1.0);
+          vec3 orton = clamp(color * brightBlur * 1.15 + blurD * 0.12, 0.0, 1.0);
+          color = clamp(mix(color, orton, u_diffusionIntensity), 0.0, 1.0);
+        } else {
+          vec3 screened = 1.0 - (1.0 - color) * (1.0 - blurD * 0.85);
+          vec3 diffused = mix(blurD, screened, 0.65);
+          color = clamp(mix(color, diffused, u_diffusionIntensity * 0.75), 0.0, 1.0);
+        }
+      }
+
+      if (u_filterMasterStrength < 0.999) {
+        color = mix(preFilters, color, u_filterMasterStrength);
+      }
+    }
+
+    // 10. Highlight Bloom (from true separable half-res Gaussian FBO)
+    if (u_bloom_intensity > 1e-4) {
+      vec3 bloom = texture(u_bloomTex, uv).rgb;
       color = clamp(color + bloom * u_bloom_intensity, 0.0, 1.0);
     }
 
     // 11. Vignette
+    vec2 centerToUV = (uv - vec2(0.5)) * 2.0;
+    float dist = length(centerToUV);
     if (u_vignette_intensity > 0.0) {
       float vignette = clamp(1.0 - (dist * dist * u_vignette_intensity), 0.0, 1.0);
       color *= vignette;
@@ -1542,7 +1989,7 @@ const FS_SOURCE = `#version 300 es
     }
 
     color = mix(origColor, color, clamp(u_overall_strength, 0.0, 1.0));
-    fragColor = vec4(color, 1.0);
+    fragColor = vec4(clamp(color, 0.0, 1.0), 1.0);
   }
 `;
 
@@ -1578,39 +2025,160 @@ function createSyntheticTestChart(): HTMLCanvasElement {
   return c;
 }
 
+function parseHexToRgb(hex: string, fallback: [number, number, number]): [number, number, number] {
+  const cleaned = (hex || "").trim().replace(/^#/, "");
+  const full = cleaned.length === 3 ? cleaned.split("").map((c) => c + c).join("") : cleaned;
+  if (full.length !== 6) return fallback;
+  const r = parseInt(full.slice(0, 2), 16);
+  const g = parseInt(full.slice(2, 4), 16);
+  const b = parseInt(full.slice(4, 6), 16);
+  if (Number.isNaN(r) || Number.isNaN(g) || Number.isNaN(b)) return fallback;
+  return [r / 255, g / 255, b / 255];
+}
+
+function compileProgram(
+  gl: WebGL2RenderingContext,
+  vsSrc: string,
+  fsSrc: string,
+  label: string
+): WebGLProgram | null {
+  const vs = gl.createShader(gl.VERTEX_SHADER);
+  const fs = gl.createShader(gl.FRAGMENT_SHADER);
+  if (!vs || !fs) return null;
+
+  gl.shaderSource(vs, vsSrc);
+  gl.compileShader(vs);
+  if (!gl.getShaderParameter(vs, gl.COMPILE_STATUS)) {
+    console.error(`[Duffy Grading] ${label} VS compile error:`, gl.getShaderInfoLog(vs));
+    gl.deleteShader(vs);
+    gl.deleteShader(fs);
+    return null;
+  }
+
+  gl.shaderSource(fs, fsSrc);
+  gl.compileShader(fs);
+  if (!gl.getShaderParameter(fs, gl.COMPILE_STATUS)) {
+    console.error(`[Duffy Grading] ${label} FS compile error:`, gl.getShaderInfoLog(fs));
+    gl.deleteShader(vs);
+    gl.deleteShader(fs);
+    return null;
+  }
+
+  const prog = gl.createProgram();
+  if (!prog) return null;
+  gl.attachShader(prog, vs);
+  gl.attachShader(prog, fs);
+  gl.linkProgram(prog);
+  gl.deleteShader(vs);
+  gl.deleteShader(fs);
+
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+    console.error(`[Duffy Grading] ${label} link error:`, gl.getProgramInfoLog(prog));
+    gl.deleteProgram(prog);
+    return null;
+  }
+  return prog;
+}
+
+function bindQuadAttributes(gl: WebGL2RenderingContext, program: WebGLProgram) {
+  gl.bindBuffer(gl.ARRAY_BUFFER, webglQuadBuffer);
+  const posAttr = gl.getAttribLocation(program, "position");
+  if (posAttr >= 0) {
+    gl.enableVertexAttribArray(posAttr);
+    gl.vertexAttribPointer(posAttr, 2, gl.FLOAT, false, 16, 0);
+  }
+  const texAttr = gl.getAttribLocation(program, "texCoord");
+  if (texAttr >= 0) {
+    gl.enableVertexAttribArray(texAttr);
+    gl.vertexAttribPointer(texAttr, 2, gl.FLOAT, false, 16, 8);
+  }
+}
+
+function allocFboTarget(
+  gl: WebGL2RenderingContext,
+  existingFbo: WebGLFramebuffer | null,
+  existingTex: WebGLTexture | null,
+  w: number,
+  h: number,
+  withMipmap: boolean
+): { fbo: WebGLFramebuffer; tex: WebGLTexture } {
+  const tex = existingTex ?? gl.createTexture()!;
+  const fbo = existingFbo ?? gl.createFramebuffer()!;
+  gl.activeTexture(gl.TEXTURE5);
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texParameteri(
+    gl.TEXTURE_2D,
+    gl.TEXTURE_MIN_FILTER,
+    withMipmap ? gl.LINEAR_MIPMAP_LINEAR : gl.LINEAR
+  );
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  return { fbo, tex };
+}
+
+function ensureBaseFbo(gl: WebGL2RenderingContext, w: number, h: number) {
+  if (baseFbo && baseTexture && baseTexW === w && baseTexH === h) return;
+  const res = allocFboTarget(gl, baseFbo, baseTexture, w, h, true);
+  baseFbo = res.fbo;
+  baseTexture = res.tex;
+  baseTexW = w;
+  baseTexH = h;
+}
+
+function ensureDenoiseFbos(gl: WebGL2RenderingContext, w: number, h: number) {
+  if (denoiseTmpFbo && workFbo && denoiseW === w && denoiseH === h) return;
+  const tmp = allocFboTarget(gl, denoiseTmpFbo, denoiseTmpTex, w, h, false);
+  const wrk = allocFboTarget(gl, workFbo, workTex, w, h, true);
+  denoiseTmpFbo = tmp.fbo;
+  denoiseTmpTex = tmp.tex;
+  workFbo = wrk.fbo;
+  workTex = wrk.tex;
+  denoiseW = w;
+  denoiseH = h;
+}
+
+function ensureHalfResBlurFbos(gl: WebGL2RenderingContext, fullW: number, fullH: number) {
+  const hw = Math.max(2, Math.round(fullW * 0.5));
+  const hh = Math.max(2, Math.round(fullH * 0.5));
+  if (blurPingFbo && halationFbo && diffusionFbo && bloomFbo && blurW === hw && blurH === hh) return;
+  const ping = allocFboTarget(gl, blurPingFbo, blurPingTex, hw, hh, false);
+  const hal = allocFboTarget(gl, halationFbo, halationTex, hw, hh, false);
+  const diff = allocFboTarget(gl, diffusionFbo, diffusionTex, hw, hh, false);
+  const blm = allocFboTarget(gl, bloomFbo, bloomTex, hw, hh, false);
+  blurPingFbo = ping.fbo;
+  blurPingTex = ping.tex;
+  halationFbo = hal.fbo;
+  halationTex = hal.tex;
+  diffusionFbo = diff.fbo;
+  diffusionTex = diff.tex;
+  bloomFbo = blm.fbo;
+  bloomTex = blm.tex;
+  blurW = hw;
+  blurH = hh;
+}
+
 function initWebGL() {
   const canvas = canvasAfter.value;
   if (!canvas) return;
 
-  webglReady = false;
+  destroyWebGLResources();
   const gl = canvas.getContext("webgl2", { preserveDrawingBuffer: true });
   if (!gl) return;
 
-  const vs = gl.createShader(gl.VERTEX_SHADER);
-  const fs = gl.createShader(gl.FRAGMENT_SHADER);
-  if (!vs || !fs) return;
-
-  gl.shaderSource(vs, VS_SOURCE);
-  gl.compileShader(vs);
-  if (!gl.getShaderParameter(vs, gl.COMPILE_STATUS)) {
-    console.error("[Duffy Grading] VS compile error:", gl.getShaderInfoLog(vs));
-    return;
-  }
-
-  gl.shaderSource(fs, FS_SOURCE);
-  gl.compileShader(fs);
-  if (!gl.getShaderParameter(fs, gl.COMPILE_STATUS)) {
-    console.error("[Duffy Grading] FS compile error:", gl.getShaderInfoLog(fs));
-    return;
-  }
-
-  const program = gl.createProgram();
-  if (!program) return;
-  gl.attachShader(program, vs);
-  gl.attachShader(program, fs);
-  gl.linkProgram(program);
-  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
-    console.error("[Duffy Grading] Program link error:", gl.getProgramInfoLog(program));
+  const pass1 = compileProgram(gl, VS_SOURCE, FS_PASS1_SOURCE, "Pass1");
+  const pass2 = compileProgram(gl, VS_SOURCE, FS_PASS2_SOURCE, "Pass2");
+  const bilateral = compileProgram(gl, VS_SOURCE, FS_BILATERAL_SOURCE, "Bilateral");
+  const blur = compileProgram(gl, VS_SOURCE, FS_SEPARABLE_BLUR_SOURCE, "SeparableBlur");
+  if (!pass1 || !pass2 || !bilateral || !blur) {
+    if (pass1) gl.deleteProgram(pass1);
+    if (pass2) gl.deleteProgram(pass2);
+    if (bilateral) gl.deleteProgram(bilateral);
+    if (blur) gl.deleteProgram(blur);
     return;
   }
 
@@ -1623,17 +2191,9 @@ function initWebGL() {
      1,  1, 1, 1,
   ]);
 
-  const buffer = gl.createBuffer();
-  gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+  webglQuadBuffer = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, webglQuadBuffer);
   gl.bufferData(gl.ARRAY_BUFFER, vertices, gl.STATIC_DRAW);
-
-  const posAttr = gl.getAttribLocation(program, "position");
-  gl.enableVertexAttribArray(posAttr);
-  gl.vertexAttribPointer(posAttr, 2, gl.FLOAT, false, 16, 0);
-
-  const texAttr = gl.getAttribLocation(program, "texCoord");
-  gl.enableVertexAttribArray(texAttr);
-  gl.vertexAttribPointer(texAttr, 2, gl.FLOAT, false, 16, 8);
 
   const makeTex = () => {
     const tex = gl.createTexture();
@@ -1649,11 +2209,210 @@ function initWebGL() {
   lutTexture = makeTex();
   gradTexture = makeTex();
 
+  // Initialize identity 2x2x2 3D LUT texture so sampler3D is always valid
+  lut3dTexture = gl.createTexture();
+  gl.activeTexture(gl.TEXTURE3);
+  gl.bindTexture(gl.TEXTURE_3D, lut3dTexture);
+  gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_R, gl.CLAMP_TO_EDGE);
+  const id3d = new Uint8Array([
+    0, 0, 0, 255,       255, 0, 0, 255,
+    0, 255, 0, 255,     255, 255, 0, 255,
+    0, 0, 255, 255,     255, 0, 255, 255,
+    0, 255, 255, 255,   255, 255, 255, 255,
+  ]);
+  gl.texImage3D(gl.TEXTURE_3D, 0, gl.RGBA8, 2, 2, 2, 0, gl.RGBA, gl.UNSIGNED_BYTE, id3d);
+
+  // Initialize identity 2x1 1D LUT texture
+  lut1dTexture = makeTex();
+  gl.activeTexture(gl.TEXTURE4);
+  gl.bindTexture(gl.TEXTURE_2D, lut1dTexture);
+  const id1d = new Uint8Array([0, 0, 0, 255, 255, 255, 255, 255]);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 2, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, id1d);
+
+  uploadedLutKey = "";
+  baseTexW = 0;
+  baseTexH = 0;
+  denoiseW = 0;
+  denoiseH = 0;
+  blurW = 0;
+  blurH = 0;
   webglContext = gl;
-  webglProgram = program;
-  webglReady = !!(webglProgram && imageTexture && lutTexture && gradTexture);
+  webglPass1Program = pass1;
+  webglPass2Program = pass2;
+  webglBilateralProgram = bilateral;
+  webglBlurProgram = blur;
+  webglReady = !!(
+    webglPass1Program &&
+    webglPass2Program &&
+    webglBilateralProgram &&
+    webglBlurProgram &&
+    webglQuadBuffer &&
+    imageTexture &&
+    lutTexture &&
+    gradTexture &&
+    lut3dTexture &&
+    lut1dTexture
+  );
 
   uploadCurrentImageToWebGL();
+  uploadActiveLutToWebGL();
+}
+
+function uploadActiveLutToWebGL() {
+  const gl = webglContext;
+  if (!webglReady || !gl || !activeParsedLut) return;
+  const lut = activeParsedLut;
+  const key = `${lut.id}:${lut.lutType}:${lut.size}`;
+  if (uploadedLutKey === key) return;
+
+  // Clear any prior GL error before attempting RGBA16F upload
+  gl.getError();
+  gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+
+  if (lut.lutType === 3 && lut3dTexture) {
+    const n = lut.size;
+    gl.activeTexture(gl.TEXTURE3);
+    gl.bindTexture(gl.TEXTURE_3D, lut3dTexture);
+    gl.texImage3D(
+      gl.TEXTURE_3D,
+      0,
+      gl.RGBA16F,
+      n,
+      n,
+      n,
+      0,
+      gl.RGBA,
+      gl.FLOAT,
+      lut.rgbaFloat
+    );
+    if (gl.getError() !== gl.NO_ERROR) {
+      gl.texImage3D(
+        gl.TEXTURE_3D,
+        0,
+        gl.RGBA8,
+        n,
+        n,
+        n,
+        0,
+        gl.RGBA,
+        gl.UNSIGNED_BYTE,
+        getLutRgbaUint8(lut)
+      );
+    }
+    uploadedLutKey = key;
+  } else if (lut.lutType === 1 && lut1dTexture) {
+    const n = lut.size;
+    gl.activeTexture(gl.TEXTURE4);
+    gl.bindTexture(gl.TEXTURE_2D, lut1dTexture);
+    gl.texImage2D(
+      gl.TEXTURE_2D,
+      0,
+      gl.RGBA16F,
+      n,
+      1,
+      0,
+      gl.RGBA,
+      gl.FLOAT,
+      lut.rgbaFloat
+    );
+    if (gl.getError() !== gl.NO_ERROR) {
+      gl.texImage2D(
+        gl.TEXTURE_2D,
+        0,
+        gl.RGBA8,
+        n,
+        1,
+        0,
+        gl.RGBA,
+        gl.UNSIGNED_BYTE,
+        getLutRgbaUint8(lut)
+      );
+    }
+    uploadedLutKey = key;
+  }
+}
+
+async function ensureActiveLutLoaded(bypassCache = false) {
+  const path = params.lut.path?.trim() || "";
+  if (!path) {
+    lutLoadRequestId++;
+    activeParsedLut = null;
+    loadedLutMeta.value = null;
+    lutErrorMessage.value = "";
+    lutLoading.value = false;
+    uploadedLutKey = "";
+    requestDraw();
+    return;
+  }
+
+  if (!bypassCache && activeParsedLut && activeParsedLut.id === path) {
+    uploadActiveLutToWebGL();
+    requestDraw();
+    return;
+  }
+
+  const reqId = ++lutLoadRequestId;
+  lutLoading.value = true;
+  lutErrorMessage.value = "";
+
+  try {
+    const parsed = await fetchBinaryLut(path, bypassCache);
+    if (reqId !== lutLoadRequestId) return;
+    activeParsedLut = parsed;
+    loadedLutMeta.value = {
+      title: parsed.title,
+      lutType: parsed.lutType,
+      size: parsed.size,
+    };
+    uploadedLutKey = "";
+    uploadActiveLutToWebGL();
+    requestDraw();
+  } catch (err: any) {
+    if (reqId !== lutLoadRequestId) return;
+    activeParsedLut = null;
+    loadedLutMeta.value = null;
+    uploadedLutKey = "";
+    lutErrorMessage.value = String(err?.message ?? `Could not load LUT: ${path}`);
+    requestDraw();
+  } finally {
+    if (reqId === lutLoadRequestId) {
+      lutLoading.value = false;
+    }
+  }
+}
+
+function onUpdateLut(next: LutState) {
+  const prevPath = params.lut.path;
+  params.lut.enabled = Boolean(next.enabled);
+  params.lut.path = String(next.path ?? "");
+  params.lut.strength = Math.max(0, Math.min(1, Number(next.strength ?? 1.0)));
+  params.lut.placement = next.placement === "pre" ? "pre" : "post";
+  onParamChange();
+  if (params.lut.path !== prevPath) {
+    ensureActiveLutLoaded(false);
+  }
+}
+
+function onLutCatalogRefreshed() {
+  if (params.lut.path) {
+    ensureActiveLutLoaded(true);
+  }
+}
+
+function onUpdateFilters(next: FiltersState) {
+  params.filters.enabled = Boolean(next.enabled);
+  params.filters.master_strength = Math.max(0, Math.min(1, Number(next.master_strength ?? 1.0)));
+  Object.assign(params.filters.split_toning, next.split_toning);
+  Object.assign(params.filters.film_finish, next.film_finish);
+  Object.assign(params.filters.halation, next.halation);
+  Object.assign(params.filters.diffusion, next.diffusion);
+  Object.assign(params.filters.detail, next.detail);
+  Object.assign(params.filters.denoise, next.denoise);
+  onParamChange();
 }
 
 function uploadCurrentImageToWebGL() {
@@ -1725,11 +2484,64 @@ function updateGradientTexture() {
   gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 256, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, imgData.data);
 }
 
+function runSeparableHalfResBlur(
+  gl: WebGL2RenderingContext,
+  blurProg: WebGLProgram,
+  srcTex: WebGLTexture,
+  dstFbo: WebGLFramebuffer,
+  sigmaFullPx: number,
+  extractMode: number,
+  threshold: number,
+  applyPerPixel: boolean,
+  shRgb: [number, number, number],
+  hiRgb: [number, number, number]
+) {
+  const f = params.filters;
+  const sigmaHalf = Math.max(0.5, sigmaFullPx * 0.5);
+  const stepPx = Math.max(0.75, sigmaHalf * 0.55);
+
+  gl.useProgram(blurProg);
+  bindQuadAttributes(gl, blurProg);
+  gl.viewport(0, 0, blurW, blurH);
+
+  // Horizontal pass: srcTex -> blurPingFbo
+  gl.bindFramebuffer(gl.FRAMEBUFFER, blurPingFbo);
+  gl.activeTexture(gl.TEXTURE6);
+  gl.bindTexture(gl.TEXTURE_2D, srcTex);
+  gl.uniform1i(gl.getUniformLocation(blurProg, "u_srcTex"), 6);
+  gl.uniform2f(gl.getUniformLocation(blurProg, "u_dir"), 1.0, 0.0);
+  gl.uniform1f(gl.getUniformLocation(blurProg, "u_stepPx"), stepPx);
+  gl.uniform1i(gl.getUniformLocation(blurProg, "u_extractMode"), extractMode);
+  gl.uniform1f(gl.getUniformLocation(blurProg, "u_threshold"), threshold);
+  gl.uniform1i(gl.getUniformLocation(blurProg, "u_applyPerPixel"), applyPerPixel ? 1 : 0);
+  gl.uniform3f(gl.getUniformLocation(blurProg, "u_stShadowColor"), shRgb[0], shRgb[1], shRgb[2]);
+  gl.uniform3f(gl.getUniformLocation(blurProg, "u_stHighlightColor"), hiRgb[0], hiRgb[1], hiRgb[2]);
+  gl.uniform1f(gl.getUniformLocation(blurProg, "u_stBalance"), f.split_toning.balance);
+  gl.uniform1f(gl.getUniformLocation(blurProg, "u_stStrength"), f.split_toning.strength);
+  gl.uniform1f(gl.getUniformLocation(blurProg, "u_vintageFade"), f.film_finish.vintage_fade);
+  gl.uniform1f(gl.getUniformLocation(blurProg, "u_bleachBypass"), f.film_finish.bleach_bypass);
+  gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+  // Vertical pass: blurPingTex -> dstFbo
+  gl.bindFramebuffer(gl.FRAMEBUFFER, dstFbo);
+  gl.activeTexture(gl.TEXTURE6);
+  gl.bindTexture(gl.TEXTURE_2D, blurPingTex);
+  gl.uniform1i(gl.getUniformLocation(blurProg, "u_srcTex"), 6);
+  gl.uniform2f(gl.getUniformLocation(blurProg, "u_dir"), 0.0, 1.0);
+  gl.uniform1f(gl.getUniformLocation(blurProg, "u_stepPx"), stepPx);
+  gl.uniform1i(gl.getUniformLocation(blurProg, "u_extractMode"), 0);
+  gl.uniform1i(gl.getUniformLocation(blurProg, "u_applyPerPixel"), 0);
+  gl.drawArrays(gl.TRIANGLES, 0, 6);
+}
+
 function renderWebGL() {
   const gl = webglContext;
-  const program = webglProgram;
+  const pass1 = webglPass1Program;
+  const pass2 = webglPass2Program;
+  const bilateralProg = webglBilateralProgram;
+  const blurProg = webglBlurProgram;
   const canvas = canvasAfter.value;
-  if (!webglReady || !gl || !program || !canvas) return;
+  if (!webglReady || !gl || !pass1 || !pass2 || !bilateralProg || !blurProg || !canvas) return;
 
   const w = proxyImageElement?.naturalWidth || 640;
   const h = proxyImageElement?.naturalHeight || 400;
@@ -1737,46 +2549,234 @@ function renderWebGL() {
     canvas.width = w;
     canvas.height = h;
   }
+
+  ensureBaseFbo(gl, canvas.width, canvas.height);
+
+  // ---------------- PASS 1 -> baseFbo (pre-filter graded image) ----------------
+  gl.bindFramebuffer(gl.FRAMEBUFFER, baseFbo);
   gl.viewport(0, 0, canvas.width, canvas.height);
-  gl.useProgram(program);
+  gl.useProgram(pass1);
+  bindQuadAttributes(gl, pass1);
 
   updateLutTexture();
-  gl.uniform1i(gl.getUniformLocation(program, "u_curvesLut"), 1);
+  gl.uniform1i(gl.getUniformLocation(pass1, "u_curvesLut"), 1);
 
   updateGradientTexture();
-  gl.uniform1i(gl.getUniformLocation(program, "u_gradientMap"), 2);
+  gl.uniform1i(gl.getUniformLocation(pass1, "u_gradientMap"), 2);
 
   gl.activeTexture(gl.TEXTURE0);
   gl.bindTexture(gl.TEXTURE_2D, imageTexture);
-  gl.uniform1i(gl.getUniformLocation(program, "u_image"), 0);
+  gl.uniform1i(gl.getUniformLocation(pass1, "u_image"), 0);
+
+  uploadActiveLutToWebGL();
+  gl.activeTexture(gl.TEXTURE3);
+  gl.bindTexture(gl.TEXTURE_3D, lut3dTexture);
+  gl.uniform1i(gl.getUniformLocation(pass1, "u_lut3d"), 3);
+
+  gl.activeTexture(gl.TEXTURE4);
+  gl.bindTexture(gl.TEXTURE_2D, lut1dTexture);
+  gl.uniform1i(gl.getUniformLocation(pass1, "u_lut1d"), 4);
+
+  const lutActive =
+    params.lut.enabled &&
+    !!params.lut.path &&
+    !!activeParsedLut &&
+    activeParsedLut.id === params.lut.path &&
+    params.lut.strength > 1e-4;
+  gl.uniform1i(gl.getUniformLocation(pass1, "u_lutType"), lutActive ? activeParsedLut!.lutType : 0);
+  gl.uniform1i(gl.getUniformLocation(pass1, "u_lutPlacement"), params.lut.placement === "pre" ? 1 : 0);
+  gl.uniform1f(gl.getUniformLocation(pass1, "u_lutStrength"), lutActive ? params.lut.strength : 0.0);
+  gl.uniform1f(gl.getUniformLocation(pass1, "u_lutSize"), lutActive ? activeParsedLut!.size : 2.0);
+  const dMin = lutActive ? activeParsedLut!.domainMin : [0, 0, 0];
+  const dMax = lutActive ? activeParsedLut!.domainMax : [1, 1, 1];
+  gl.uniform3f(gl.getUniformLocation(pass1, "u_lutDomainMin"), dMin[0], dMin[1], dMin[2]);
+  gl.uniform3f(gl.getUniformLocation(pass1, "u_lutDomainMax"), dMax[0], dMax[1], dMax[2]);
 
   const modes = ["Normal", "Overlay", "Soft Light", "Multiply", "Screen"];
   const blendIndex = Math.max(0, modes.indexOf(params.gradient_map.blending_mode));
 
-  gl.uniform1i(gl.getUniformLocation(program, "u_gradientEnabled"), params.gradient_map.enabled ? 1 : 0);
-  gl.uniform1f(gl.getUniformLocation(program, "u_gradientOpacity"), params.gradient_map.opacity);
-  gl.uniform1i(gl.getUniformLocation(program, "u_gradientBlendingMode"), blendIndex);
+  gl.uniform1i(gl.getUniformLocation(pass1, "u_gradientEnabled"), params.gradient_map.enabled ? 1 : 0);
+  gl.uniform1f(gl.getUniformLocation(pass1, "u_gradientOpacity"), params.gradient_map.opacity);
+  gl.uniform1i(gl.getUniformLocation(pass1, "u_gradientBlendingMode"), blendIndex);
 
-  gl.uniform1f(gl.getUniformLocation(program, "u_temperature"), params.white_balance.temperature);
-  gl.uniform1f(gl.getUniformLocation(program, "u_tint"), params.white_balance.tint);
-  gl.uniform1f(gl.getUniformLocation(program, "u_exposure"), params.exposure_contrast_saturation.exposure);
-  gl.uniform1f(gl.getUniformLocation(program, "u_contrast"), params.exposure_contrast_saturation.contrast);
-  gl.uniform1f(gl.getUniformLocation(program, "u_saturation"), params.exposure_contrast_saturation.saturation);
-  gl.uniform1f(gl.getUniformLocation(program, "u_vibrance"), params.exposure_contrast_saturation.vibrance);
-  gl.uniform1f(gl.getUniformLocation(program, "u_hue_shift"), params.exposure_contrast_saturation.hue_shift);
-  gl.uniform1f(gl.getUniformLocation(program, "u_shadows"), params.shadows_highlights.shadows);
-  gl.uniform1f(gl.getUniformLocation(program, "u_highlights"), params.shadows_highlights.highlights);
-  gl.uniform1f(gl.getUniformLocation(program, "u_lift"), params.lift_gamma_gain.lift);
-  gl.uniform1f(gl.getUniformLocation(program, "u_gamma"), params.lift_gamma_gain.gamma);
-  gl.uniform1f(gl.getUniformLocation(program, "u_gain"), params.lift_gamma_gain.gain);
-  gl.uniform1f(gl.getUniformLocation(program, "u_chromatic_aberration"), params.chromatic_aberration);
-  gl.uniform1f(gl.getUniformLocation(program, "u_grain_intensity"), params.film_grain);
-  gl.uniform1f(gl.getUniformLocation(program, "u_sharpen_intensity"), params.sharpen);
-  gl.uniform1f(gl.getUniformLocation(program, "u_vignette_intensity"), params.vignette_intensity);
-  gl.uniform1f(gl.getUniformLocation(program, "u_bloom_intensity"), params.bloom.intensity);
-  gl.uniform1f(gl.getUniformLocation(program, "u_bloom_threshold"), params.bloom.threshold);
-  gl.uniform1f(gl.getUniformLocation(program, "u_bloom_radius"), params.bloom.radius);
-  gl.uniform1f(gl.getUniformLocation(program, "u_overall_strength"), overallStrength.value);
+  gl.uniform1f(gl.getUniformLocation(pass1, "u_temperature"), params.white_balance.temperature);
+  gl.uniform1f(gl.getUniformLocation(pass1, "u_tint"), params.white_balance.tint);
+  gl.uniform1f(gl.getUniformLocation(pass1, "u_exposure"), params.exposure_contrast_saturation.exposure);
+  gl.uniform1f(gl.getUniformLocation(pass1, "u_contrast"), params.exposure_contrast_saturation.contrast);
+  gl.uniform1f(gl.getUniformLocation(pass1, "u_saturation"), params.exposure_contrast_saturation.saturation);
+  gl.uniform1f(gl.getUniformLocation(pass1, "u_vibrance"), params.exposure_contrast_saturation.vibrance);
+  gl.uniform1f(gl.getUniformLocation(pass1, "u_hue_shift"), params.exposure_contrast_saturation.hue_shift);
+  gl.uniform1f(gl.getUniformLocation(pass1, "u_shadows"), params.shadows_highlights.shadows);
+  gl.uniform1f(gl.getUniformLocation(pass1, "u_highlights"), params.shadows_highlights.highlights);
+  gl.uniform1f(gl.getUniformLocation(pass1, "u_lift"), params.lift_gamma_gain.lift);
+  gl.uniform1f(gl.getUniformLocation(pass1, "u_gamma"), params.lift_gamma_gain.gamma);
+  gl.uniform1f(gl.getUniformLocation(pass1, "u_gain"), params.lift_gamma_gain.gain);
+  gl.uniform1f(gl.getUniformLocation(pass1, "u_chromatic_aberration"), params.chromatic_aberration);
+  gl.uniform1f(gl.getUniformLocation(pass1, "u_sharpen_intensity"), params.sharpen);
+
+  gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+  const f = params.filters;
+  const filtersActive = !isIdentityFilters(f);
+  const shortEdge = Math.max(1.0, Math.min(canvas.width, canvas.height));
+  const shRgb = parseHexToRgb(f.split_toning.shadow_color, [0.118, 0.227, 0.373]);
+  const hiRgb = parseHexToRgb(f.split_toning.highlight_color, [0.961, 0.620, 0.043]);
+  const hasPerPixel =
+    filtersActive &&
+    (f.split_toning.strength > 1e-4 || f.film_finish.vintage_fade > 1e-4 || f.film_finish.bleach_bypass > 1e-4);
+
+  // ---------------- PASS 1b (Optional): Separable Bilateral Denoise ----------------
+  let activeWorkTex: WebGLTexture = baseTexture!;
+  if (filtersActive && f.denoise.strength > 1e-4) {
+    ensureDenoiseFbos(gl, canvas.width, canvas.height);
+    const sigmaDen = Math.max(1.0, (f.denoise.radius_pct * 0.01) * shortEdge);
+    const stepDen = Math.max(1.0, Math.round(sigmaDen * 0.5));
+
+    gl.useProgram(bilateralProg);
+    bindQuadAttributes(gl, bilateralProg);
+    gl.viewport(0, 0, canvas.width, canvas.height);
+
+    // H pass: baseTexture -> denoiseTmpFbo
+    gl.bindFramebuffer(gl.FRAMEBUFFER, denoiseTmpFbo);
+    gl.activeTexture(gl.TEXTURE5);
+    gl.bindTexture(gl.TEXTURE_2D, baseTexture);
+    gl.uniform1i(gl.getUniformLocation(bilateralProg, "u_srcTex"), 5);
+    gl.uniform1i(gl.getUniformLocation(bilateralProg, "u_origBaseTex"), 5);
+    gl.uniform2f(gl.getUniformLocation(bilateralProg, "u_dir"), 1.0, 0.0);
+    gl.uniform1f(gl.getUniformLocation(bilateralProg, "u_stepPx"), stepDen);
+    gl.uniform1f(gl.getUniformLocation(bilateralProg, "u_edgeThreshold"), f.denoise.edge_threshold);
+    gl.uniform1f(gl.getUniformLocation(bilateralProg, "u_blendStrength"), 0.0);
+    gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+    // V pass: denoiseTmpTex -> workFbo (blended with baseTexture by denoise.strength)
+    gl.bindFramebuffer(gl.FRAMEBUFFER, workFbo);
+    gl.activeTexture(gl.TEXTURE6);
+    gl.bindTexture(gl.TEXTURE_2D, denoiseTmpTex);
+    gl.uniform1i(gl.getUniformLocation(bilateralProg, "u_srcTex"), 6);
+    gl.uniform1i(gl.getUniformLocation(bilateralProg, "u_origBaseTex"), 5);
+    gl.uniform2f(gl.getUniformLocation(bilateralProg, "u_dir"), 0.0, 1.0);
+    gl.uniform1f(gl.getUniformLocation(bilateralProg, "u_blendStrength"), f.denoise.strength);
+    gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+    activeWorkTex = workTex!;
+  }
+
+  // Generate hardware mipmap pyramid on activeWorkTex (for Clarity & USM)
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.activeTexture(gl.TEXTURE6);
+  gl.bindTexture(gl.TEXTURE_2D, activeWorkTex);
+  gl.generateMipmap(gl.TEXTURE_2D);
+
+  // ---------------- MULTI-PASS HALF-RES SEPARABLE BLURS (Lazy, only when active) ----------------
+  const needHalation = filtersActive && f.halation.intensity > 1e-4;
+  const needDiffusion = filtersActive && f.diffusion.intensity > 1e-4;
+  const needBloom = params.bloom.intensity > 1e-4 && params.bloom.radius > 0.0;
+
+  if (needHalation || needDiffusion || needBloom) {
+    ensureHalfResBlurFbos(gl, canvas.width, canvas.height);
+    if (needHalation) {
+      const sigmaH = Math.max(0.75, (f.halation.radius_pct * 0.01) * shortEdge);
+      runSeparableHalfResBlur(
+        gl,
+        blurProg,
+        activeWorkTex,
+        halationFbo!,
+        sigmaH,
+        1,
+        f.halation.threshold,
+        hasPerPixel,
+        shRgb,
+        hiRgb
+      );
+    }
+    if (needDiffusion) {
+      const sigmaD = Math.max(0.75, (f.diffusion.radius_pct * 0.01) * shortEdge);
+      runSeparableHalfResBlur(
+        gl,
+        blurProg,
+        activeWorkTex,
+        diffusionFbo!,
+        sigmaD,
+        0,
+        0.0,
+        hasPerPixel,
+        shRgb,
+        hiRgb
+      );
+    }
+    if (needBloom) {
+      const sigmaB = Math.max(0.75, params.bloom.radius * 1.5);
+      runSeparableHalfResBlur(
+        gl,
+        blurProg,
+        activeWorkTex,
+        bloomFbo!,
+        sigmaB,
+        2,
+        params.bloom.threshold,
+        hasPerPixel,
+        shRgb,
+        hiRgb
+      );
+    }
+  }
+
+  // ---------------- PASS 2 -> Screen (Final Composite) ----------------
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.viewport(0, 0, canvas.width, canvas.height);
+  gl.useProgram(pass2);
+  bindQuadAttributes(gl, pass2);
+
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_2D, imageTexture);
+  gl.uniform1i(gl.getUniformLocation(pass2, "u_image"), 0);
+
+  gl.activeTexture(gl.TEXTURE5);
+  gl.bindTexture(gl.TEXTURE_2D, baseTexture);
+  gl.uniform1i(gl.getUniformLocation(pass2, "u_baseTex"), 5);
+
+  gl.activeTexture(gl.TEXTURE6);
+  gl.bindTexture(gl.TEXTURE_2D, activeWorkTex);
+  gl.uniform1i(gl.getUniformLocation(pass2, "u_workTex"), 6);
+
+  gl.activeTexture(gl.TEXTURE7);
+  gl.bindTexture(gl.TEXTURE_2D, needHalation && halationTex ? halationTex : activeWorkTex);
+  gl.uniform1i(gl.getUniformLocation(pass2, "u_halationTex"), 7);
+
+  gl.activeTexture(gl.TEXTURE8);
+  gl.bindTexture(gl.TEXTURE_2D, needDiffusion && diffusionTex ? diffusionTex : activeWorkTex);
+  gl.uniform1i(gl.getUniformLocation(pass2, "u_diffusionTex"), 8);
+
+  gl.activeTexture(gl.TEXTURE9);
+  gl.bindTexture(gl.TEXTURE_2D, needBloom && bloomTex ? bloomTex : activeWorkTex);
+  gl.uniform1i(gl.getUniformLocation(pass2, "u_bloomTex"), 9);
+
+  gl.uniform1i(gl.getUniformLocation(pass2, "u_filtersEnabled"), filtersActive ? 1 : 0);
+  gl.uniform1f(gl.getUniformLocation(pass2, "u_filterMasterStrength"), f.master_strength);
+
+  gl.uniform3f(gl.getUniformLocation(pass2, "u_stShadowColor"), shRgb[0], shRgb[1], shRgb[2]);
+  gl.uniform3f(gl.getUniformLocation(pass2, "u_stHighlightColor"), hiRgb[0], hiRgb[1], hiRgb[2]);
+  gl.uniform1f(gl.getUniformLocation(pass2, "u_stBalance"), f.split_toning.balance);
+  gl.uniform1f(gl.getUniformLocation(pass2, "u_stStrength"), f.split_toning.strength);
+
+  gl.uniform1f(gl.getUniformLocation(pass2, "u_vintageFade"), f.film_finish.vintage_fade);
+  gl.uniform1f(gl.getUniformLocation(pass2, "u_bleachBypass"), f.film_finish.bleach_bypass);
+
+  gl.uniform1f(gl.getUniformLocation(pass2, "u_clarity"), f.detail.clarity);
+  gl.uniform1f(gl.getUniformLocation(pass2, "u_usmAmount"), f.detail.usm_amount);
+  gl.uniform1f(gl.getUniformLocation(pass2, "u_usmRadiusPct"), f.detail.usm_radius_pct);
+  gl.uniform1f(gl.getUniformLocation(pass2, "u_usmThreshold"), f.detail.usm_threshold);
+
+  gl.uniform1f(gl.getUniformLocation(pass2, "u_halationIntensity"), needHalation ? f.halation.intensity : 0.0);
+  gl.uniform1f(gl.getUniformLocation(pass2, "u_halationWarmth"), f.halation.warmth);
+
+  gl.uniform1f(gl.getUniformLocation(pass2, "u_diffusionIntensity"), needDiffusion ? f.diffusion.intensity : 0.0);
+  gl.uniform1i(gl.getUniformLocation(pass2, "u_diffusionMode"), f.diffusion.mode === "orton" ? 1 : 0);
+
+  gl.uniform1f(gl.getUniformLocation(pass2, "u_bloom_intensity"), needBloom ? params.bloom.intensity : 0.0);
+  gl.uniform1f(gl.getUniformLocation(pass2, "u_vignette_intensity"), params.vignette_intensity);
+  gl.uniform1f(gl.getUniformLocation(pass2, "u_grain_intensity"), params.film_grain);
+  gl.uniform1f(gl.getUniformLocation(pass2, "u_overall_strength"), overallStrength.value);
 
   gl.drawArrays(gl.TRIANGLES, 0, 6);
   computeClientHistogram();
@@ -1907,7 +2907,68 @@ function hydrateState(raw: unknown) {
     params.vignette_intensity = Number(data.vignette_intensity ?? 0);
     params.film_grain = Number(data.film_grain ?? 0);
 
+    if (data.lut && typeof data.lut === "object") {
+      params.lut.enabled = Boolean(data.lut.enabled);
+      params.lut.path = typeof data.lut.path === "string" ? data.lut.path : "";
+      params.lut.strength = Number(data.lut.strength ?? 1.0);
+      params.lut.placement = data.lut.placement === "pre" ? "pre" : "post";
+    } else {
+      params.lut.enabled = false;
+      params.lut.path = "";
+      params.lut.strength = 1.0;
+      params.lut.placement = "post";
+    }
+
+    const defF = DEFAULT_FILTERS();
+    if (data.filters && typeof data.filters === "object") {
+      const rf = data.filters;
+      params.filters.enabled = Boolean(rf.enabled);
+      params.filters.master_strength = Number(rf.master_strength ?? 1.0);
+      params.filters.split_toning = {
+        shadow_color: String(rf.split_toning?.shadow_color ?? defF.split_toning.shadow_color),
+        highlight_color: String(rf.split_toning?.highlight_color ?? defF.split_toning.highlight_color),
+        balance: Number(rf.split_toning?.balance ?? 0.0),
+        strength: Number(rf.split_toning?.strength ?? 0.0),
+      };
+      params.filters.film_finish = {
+        vintage_fade: Number(rf.film_finish?.vintage_fade ?? 0.0),
+        bleach_bypass: Number(rf.film_finish?.bleach_bypass ?? 0.0),
+      };
+      params.filters.halation = {
+        intensity: Number(rf.halation?.intensity ?? 0.0),
+        threshold: Number(rf.halation?.threshold ?? defF.halation.threshold),
+        radius_pct: Number(rf.halation?.radius_pct ?? defF.halation.radius_pct),
+        warmth: Number(rf.halation?.warmth ?? defF.halation.warmth),
+      };
+      params.filters.diffusion = {
+        intensity: Number(rf.diffusion?.intensity ?? 0.0),
+        radius_pct: Number(rf.diffusion?.radius_pct ?? defF.diffusion.radius_pct),
+        mode: rf.diffusion?.mode === "orton" ? "orton" : "pro_mist",
+      };
+      params.filters.detail = {
+        clarity: Number(rf.detail?.clarity ?? 0.0),
+        usm_amount: Number(rf.detail?.usm_amount ?? 0.0),
+        usm_radius_pct: Number(rf.detail?.usm_radius_pct ?? defF.detail.usm_radius_pct),
+        usm_threshold: Number(rf.detail?.usm_threshold ?? defF.detail.usm_threshold),
+      };
+      params.filters.denoise = {
+        strength: Number(rf.denoise?.strength ?? 0.0),
+        radius_pct: Number(rf.denoise?.radius_pct ?? defF.denoise.radius_pct),
+        edge_threshold: Number(rf.denoise?.edge_threshold ?? defF.denoise.edge_threshold),
+      };
+    } else {
+      Object.assign(params.filters, defF);
+    }
+
     recalculateLuts();
+    if (params.lut.path) {
+      ensureActiveLutLoaded(false);
+    } else {
+      activeParsedLut = null;
+      loadedLutMeta.value = null;
+      lutErrorMessage.value = "";
+      uploadedLutKey = "";
+    }
     requestDraw();
   } catch (err) {
     console.warn("[Duffy Grading] Could not parse state:", err);
@@ -1938,6 +2999,17 @@ function serializeParams(): GradingPayload {
     sharpen: params.sharpen,
     vignette_intensity: params.vignette_intensity,
     film_grain: params.film_grain,
+    lut: { ...params.lut },
+    filters: {
+      enabled: params.filters.enabled,
+      master_strength: params.filters.master_strength,
+      split_toning: { ...params.filters.split_toning },
+      film_finish: { ...params.filters.film_finish },
+      halation: { ...params.filters.halation },
+      diffusion: { ...params.filters.diffusion },
+      detail: { ...params.filters.detail },
+      denoise: { ...params.filters.denoise },
+    },
     overall_strength: overallStrength.value,
     ...(session.value?.inputSignature ? { input_signature: session.value.inputSignature } : {}),
   };
@@ -2061,6 +3133,9 @@ function openEditor() {
       studioResizeObserver.observe(studioViewportRef.value);
     }
     initWebGL();
+    if (params.lut.path) {
+      ensureActiveLutLoaded(false);
+    }
     requestDraw();
   });
 }
@@ -2078,6 +3153,7 @@ function closeEditor() {
   }
   studioResizeObserver?.disconnect();
   studioResizeObserver = null;
+  destroyWebGLResources();
   editorOpen.value = false;
 }
 
@@ -2514,6 +3590,7 @@ function setExecutionResult(payload: {
   processedThumb?: any;
   histogram?: any;
   savedState?: string;
+  lutWarnings?: string[];
 }) {
   if (payload.originalThumb) {
     const url = buildViewUrl(payload.originalThumb);
@@ -2534,6 +3611,10 @@ function setExecutionResult(payload: {
   }
   if (payload.savedState) {
     hydrateState(payload.savedState);
+  }
+  if (Array.isArray(payload.lutWarnings) && payload.lutWarnings.length > 0) {
+    lutErrorMessage.value = String(payload.lutWarnings[0]);
+    statusMessage.value = String(payload.lutWarnings[0]);
   }
 }
 
@@ -2556,6 +3637,69 @@ function onReconnected() {
   rehydrate();
 }
 
+function destroyWebGLResources() {
+  const gl = webglContext;
+  if (gl) {
+    if (imageTexture) gl.deleteTexture(imageTexture);
+    if (lutTexture) gl.deleteTexture(lutTexture);
+    if (gradTexture) gl.deleteTexture(gradTexture);
+    if (lut3dTexture) gl.deleteTexture(lut3dTexture);
+    if (lut1dTexture) gl.deleteTexture(lut1dTexture);
+    if (baseTexture) gl.deleteTexture(baseTexture);
+    if (baseFbo) gl.deleteFramebuffer(baseFbo);
+    if (denoiseTmpTex) gl.deleteTexture(denoiseTmpTex);
+    if (denoiseTmpFbo) gl.deleteFramebuffer(denoiseTmpFbo);
+    if (workTex) gl.deleteTexture(workTex);
+    if (workFbo) gl.deleteFramebuffer(workFbo);
+    if (blurPingTex) gl.deleteTexture(blurPingTex);
+    if (blurPingFbo) gl.deleteFramebuffer(blurPingFbo);
+    if (halationTex) gl.deleteTexture(halationTex);
+    if (halationFbo) gl.deleteFramebuffer(halationFbo);
+    if (diffusionTex) gl.deleteTexture(diffusionTex);
+    if (diffusionFbo) gl.deleteFramebuffer(diffusionFbo);
+    if (bloomTex) gl.deleteTexture(bloomTex);
+    if (bloomFbo) gl.deleteFramebuffer(bloomFbo);
+    if (webglQuadBuffer) gl.deleteBuffer(webglQuadBuffer);
+    if (webglPass1Program) gl.deleteProgram(webglPass1Program);
+    if (webglPass2Program) gl.deleteProgram(webglPass2Program);
+    if (webglBilateralProgram) gl.deleteProgram(webglBilateralProgram);
+    if (webglBlurProgram) gl.deleteProgram(webglBlurProgram);
+  }
+  imageTexture = null;
+  lutTexture = null;
+  gradTexture = null;
+  lut3dTexture = null;
+  lut1dTexture = null;
+  baseTexture = null;
+  baseFbo = null;
+  baseTexW = 0;
+  baseTexH = 0;
+  denoiseTmpTex = null;
+  denoiseTmpFbo = null;
+  workTex = null;
+  workFbo = null;
+  denoiseW = 0;
+  denoiseH = 0;
+  blurPingTex = null;
+  blurPingFbo = null;
+  halationTex = null;
+  halationFbo = null;
+  diffusionTex = null;
+  diffusionFbo = null;
+  bloomTex = null;
+  bloomFbo = null;
+  blurW = 0;
+  blurH = 0;
+  webglQuadBuffer = null;
+  webglPass1Program = null;
+  webglPass2Program = null;
+  webglBilateralProgram = null;
+  webglBlurProgram = null;
+  webglContext = null;
+  webglReady = false;
+  uploadedLutKey = "";
+}
+
 function cleanup() {
   api.removeEventListener(PAUSE_EVENT, onPauseEvent);
   api.removeEventListener("execution_interrupted", onExecutionStopped);
@@ -2569,6 +3713,7 @@ function cleanup() {
   animFrameId = 0;
   if (rehydrateTimer) clearTimeout(rehydrateTimer);
   rehydrateTimer = null;
+  destroyWebGLResources();
 }
 
 watch(editorOpen, (open) => {
@@ -3113,7 +4258,7 @@ defineExpose({
 
 .rtg-tabs {
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
+  grid-template-columns: repeat(5, 1fr);
   background: #11131a;
   border-bottom: 1px solid rgba(255, 255, 255, 0.08);
 }

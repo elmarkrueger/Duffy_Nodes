@@ -9,6 +9,8 @@ Protocol:
 * WS event  ``duffy-grading-pause``       (server -> executing client)
 * POST      ``/duffy/grading/resume``     (client -> server)
 * GET       ``/duffy/grading/pending``    (rehydrate after page reload)
+* GET       ``/duffy/grading/luts``       (dynamic .cube catalog discovery)
+* GET       ``/duffy/grading/lut``        (compact binary DLUT payload)
 """
 
 from __future__ import annotations
@@ -19,7 +21,9 @@ import logging
 import os
 import threading
 import time
+import urllib.parse
 import uuid
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -32,8 +36,10 @@ import server
 from comfy_api.latest import io
 
 try:  # Support both package-relative and direct (test) imports.
+    from . import real_time_grading_filters as gf
     from . import real_time_grading_math as gm
 except ImportError:  # pragma: no cover - exercised by direct file loading in tests
+    import real_time_grading_filters as gf  # type: ignore
     import real_time_grading_math as gm  # type: ignore
 
 NODE_ID = "Duffy_RealTimeGradingProcessor"
@@ -185,6 +191,38 @@ def pending_payloads() -> list[dict[str, Any]]:
         return [dict(session["payload"]) for session in PENDING_GRADING_SESSIONS.values()]
 
 
+def handle_list_luts(luts_dir: Path | None = None) -> tuple[int, dict[str, Any]]:
+    """Return the dynamically scanned ``.cube`` catalog from ``D:\\Duffy_Nodes\\luts``."""
+    return 200, gf.discover_luts(luts_dir=luts_dir)
+
+
+def handle_get_lut(
+    lut_id: Any,
+    luts_dir: Path | None = None,
+) -> tuple[int, bytes | dict[str, Any], dict[str, str]]:
+    """Validate and serve a parsed ``.cube`` LUT as compact binary ``DLUT``."""
+    rel_id = gf.sanitize_lut_id(lut_id)
+    if not rel_id:
+        return 400, {"status": "error", "message": "Invalid LUT identifier."}, {}
+
+    try:
+        lut = gf.load_cube_lut(rel_id, luts_dir=luts_dir)
+    except FileNotFoundError:
+        return 404, {"status": "error", "message": "LUT file not found."}, {}
+    except (ValueError, OSError) as exc:
+        return 400, {"status": "error", "message": f"Invalid .cube LUT: {exc}"}, {}
+
+    payload = gf.serialize_lut_binary(lut)
+    headers = {
+        "X-LUT-Title": urllib.parse.quote(lut.title, safe=" -_.()"),
+        "X-LUT-Type": lut.lut_type,
+        "X-LUT-Size": str(lut.size),
+        "ETag": f'"{lut.mtime_ns}-{lut.size_bytes}"',
+        "Cache-Control": "no-cache",
+    }
+    return 200, payload, headers
+
+
 try:
     routes = server.PromptServer.instance.routes
 
@@ -206,6 +244,28 @@ try:
         from aiohttp import web
 
         return web.json_response({"sessions": pending_payloads()})
+
+    @routes.get("/duffy/grading/luts")
+    async def duffy_grading_luts(request):
+        from aiohttp import web
+
+        status, body = handle_list_luts()
+        return web.json_response(body, status=status)
+
+    @routes.get("/duffy/grading/lut")
+    async def duffy_grading_lut(request):
+        from aiohttp import web
+
+        lut_id = request.query.get("id", "")
+        status, payload, headers = handle_get_lut(lut_id)
+        if status != 200 or not isinstance(payload, (bytes, bytearray)):
+            return web.json_response(payload, status=status)
+        return web.Response(
+            body=payload,
+            status=200,
+            content_type="application/octet-stream",
+            headers=headers,
+        )
 except Exception as exc:  # pragma: no cover - server not available during isolated testing
     logging.debug("[Duffy Grading] Route registration skipped: %s", exc)
 
@@ -281,7 +341,7 @@ class DuffyRealTimeGradingProcessor(io.ComfyNode):
                 "Interactive real-time color grading and post-processing shader suite. "
                 "Pauses the workflow so you can pass the image through or open the full-screen "
                 "WebGL2 Studio Editor to manipulate RGB curves, white balance, exposure/contrast/saturation, "
-                "shadows/highlights, lift/gamma/gain, gradient maps, bloom, chromatic aberration, "
+                "shadows/highlights, lift/gamma/gain, gradient maps, 3D/1D .cube LUTs, bloom, chromatic aberration, "
                 "sharpening, vignette, and film grain."
             ),
             inputs=[
@@ -322,6 +382,16 @@ class DuffyRealTimeGradingProcessor(io.ComfyNode):
                     optional=True,
                     display_name="Mask (Optional)",
                     tooltip="Optional mask [H, W] or [B, H, W] restricting where grading is applied.",
+                ),
+                io.String.Input(
+                    "lut_override",
+                    optional=True,
+                    force_input=True,
+                    display_name="LUT Override (Optional)",
+                    tooltip=(
+                        "Optional relative .cube path inside luts/ (e.g. 'Apple/Apple Mono.cube'), "
+                        "LUT name, or 'none' to programmatically override the active LUT for batch sweeps."
+                    ),
                 ),
             ],
             outputs=[
@@ -369,6 +439,16 @@ class DuffyRealTimeGradingProcessor(io.ComfyNode):
                 if not isinstance(parsed, dict):
                     return "shader_params must be a JSON object."
 
+        lut_override = kwargs.get("lut_override")
+        if lut_override is not None:
+            if not isinstance(lut_override, str):
+                return "lut_override must be a string."
+            if lut_override.strip():
+                try:
+                    gf.resolve_lut_override(lut_override)
+                except ValueError as exc:
+                    return f"Invalid lut_override: {exc}"
+
         return True
 
     @classmethod
@@ -379,13 +459,26 @@ class DuffyRealTimeGradingProcessor(io.ComfyNode):
 
         shader_params = kwargs.get("shader_params", "{}")
         overall_strength = kwargs.get("overall_strength", 1.0)
+        lut_override = kwargs.get("lut_override")
+        lut_sig: tuple[str, int, int] = ("", -1, -1)
+        override_tag = ""
         try:
             parsed = json.loads(shader_params) if isinstance(shader_params, str) else {}
+            if isinstance(parsed, dict):
+                active_lut = parsed.get("lut")
+                if isinstance(lut_override, str) and lut_override.strip():
+                    override_tag = lut_override.strip()
+                    try:
+                        ov_enabled, ov_path = gf.resolve_lut_override(override_tag)
+                        active_lut = {"enabled": ov_enabled, "path": ov_path, "strength": 1.0}
+                    except ValueError:
+                        active_lut = None
+                lut_sig = gf.lut_file_signature(active_lut)
             canonical = json.dumps(parsed, sort_keys=True, separators=(",", ":"))
         except (json.JSONDecodeError, ValueError, TypeError):
             canonical = str(shader_params)
 
-        raw_key = f"{pause_mode}:{overall_strength}:{canonical}"
+        raw_key = f"{pause_mode}:{overall_strength}:{canonical}:{override_tag}:{lut_sig[0]}:{lut_sig[1]}:{lut_sig[2]}"
         return hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
 
     @classmethod
@@ -396,6 +489,7 @@ class DuffyRealTimeGradingProcessor(io.ComfyNode):
         overall_strength: float = 1.0,
         shader_params: str = "{}",
         mask: torch.Tensor | None = None,
+        lut_override: str | None = None,
         **kwargs,
     ) -> io.NodeOutput:
         del kwargs
@@ -415,6 +509,26 @@ class DuffyRealTimeGradingProcessor(io.ComfyNode):
 
         saved = gm.parse_saved_params(shader_params)
         params = saved or gm.default_params()
+        lut_warnings: list[str] = []
+
+        if isinstance(lut_override, str) and lut_override.strip():
+            try:
+                ov_enabled, ov_path = gf.resolve_lut_override(lut_override)
+                cur_lut = dict(params.get("lut") or gf.default_lut_params())
+                if not ov_enabled:
+                    cur_lut["enabled"] = False
+                    cur_lut["path"] = ""
+                else:
+                    cur_lut["enabled"] = True
+                    cur_lut["path"] = ov_path
+                    if float(cur_lut.get("strength", 1.0)) <= 1e-6:
+                        cur_lut["strength"] = 1.0
+                params["lut"] = cur_lut
+            except ValueError as exc:
+                msg = f"Invalid lut_override '{lut_override}': {exc}"
+                logging.warning("[Duffy Grading] %s", msg)
+                lut_warnings.append(msg)
+
         signature = gm.tensor_signature(image, mask)
 
         if pause_mode == "always":
@@ -448,21 +562,25 @@ class DuffyRealTimeGradingProcessor(io.ComfyNode):
             device=model_management.get_torch_device(),
             output_device=model_management.intermediate_device(),
             output_dtype=model_management.intermediate_dtype(),
+            warnings_out=lut_warnings,
         )
 
-        grading_data = json.dumps(
-            {
-                **params,
-                "paused": paused,
-                "image_size": [int(image.shape[2]), int(image.shape[1])],
-            }
-        )
+        grading_data_obj: dict[str, Any] = {
+            **params,
+            "paused": paused,
+            "image_size": [int(image.shape[2]), int(image.shape[1])],
+        }
+        if lut_warnings:
+            grading_data_obj["warnings"] = lut_warnings
+        grading_data = json.dumps(grading_data_obj)
 
         histogram = gm.compute_histogram(graded[0])
         ui_payload: dict[str, Any] = {
             "grading_state": [json.dumps(params)],
             "histogram": [histogram],
         }
+        if lut_warnings:
+            ui_payload["lut_warnings"] = lut_warnings
         try:
             uid = uuid.uuid4().hex
             orig_thumb = _write_result_thumbnail(image[0], f"orig_{uid}")
