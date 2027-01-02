@@ -52,6 +52,19 @@ class DuffyNodesExtension(ComfyExtension):
         from .nodes.node_replacements import register_all_replacements
         await register_all_replacements()
 
+        try:
+            from .utils.qwen4.discovery import ensure_llm_folder_registered
+            from .utils.qwen4.runtime import (
+                install_comfy_unload_hook,
+                register_workflow_unload_provider,
+            )
+
+            ensure_llm_folder_registered()
+            install_comfy_unload_hook()
+            await register_workflow_unload_provider()
+        except Exception as exc:
+            logging.warning("[ Duffy_Nodes ] Qwen4 startup hook initialization skipped: %s", exc)
+
     async def get_node_list(self) -> list[type[io.ComfyNode]]:
         """
         Returns the list of active V3 schema nodes to the application registry.
