@@ -75,6 +75,8 @@ from .prompt_loader import DuffyPromptLoader
 from .prompt_splitter import DuffyPromptSplitter
 from .qwen3_vl_gguf_analyzer import DuffyQwen3VLGGUFAnalyzer
 from .qwen38_vlm_prompt_generator import DuffyQwen38VLMPromptGenerator
+from .qwen4_unload_vram import DuffyQwen4UnloadVRAM
+from .qwen4_vision_prompt import DuffyQwen4VisionPrompt
 from .qwen_gguf_analyzer import DuffyQwenGGUFAnalyzer
 from .real_time_grading_processor import DuffyRealTimeGradingProcessor
 from .resolution_selector import DuffyResolutionSelector
@@ -181,6 +183,8 @@ NODE_LIST = [
     DuffyQwenGGUFAnalyzer,
     DuffyQwen3VLGGUFAnalyzer,
     DuffyQwen38VLMPromptGenerator,
+    DuffyQwen4VisionPrompt,
+    DuffyQwen4UnloadVRAM,
     DuffyOmniModelNode,
     # Group Control
     DuffyNativeGroupBypasser,
